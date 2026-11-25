@@ -37,7 +37,7 @@ api.example.com（或 *.example.com）   每个健康节点一条 A / AAAA 记�
 | 方法 | 职责 |
 |---|---|
 | `health()` | 每 10 秒并行探测所有节点的健康检查地址，连续失败摘除、连续成功加回；预热节点通过检查后立即上线（tick 正在运行时等下一轮），并同步 DNS |
-| `tick()` | 推进节点生命周期 → 自动修复 → 维持 min / max → 按指标扩缩容 → 同步 DNS → 发送通知 → 心跳 |
+| `tick()` | （状态库是新建的时先接管云上现有的机器 →）推进节点生命周期 → 自动修复 → 维持 min / max → 按指标扩缩容 → 同步 DNS → 发送通知 → 心跳 |
 
 节点生命周期：建机（PROVISIONING）→ 启动（BOOTING）→ 预热（WARMING，健康检查通过才上线）→ 在线（IN_SERVICE）→ 排空（DRAINING）→ 删除（TERMINATED）。
 
@@ -77,7 +77,7 @@ composer require wcore/dnslb:dev-main
 
 复制 [examples/config.php](examples/config.php)（Route 53）或 [examples/config-cloudflare.php](examples/config-cloudflare.php)（Cloudflare），每个服务（一批节点，可以发布到一个或多个域名）一个配置文件，例如 `/etc/dnslb/web.php`。示例中每一项都有注释。要点：
 
-- `service`：服务名，在同一个云账号内必须唯一，不同环境用不同的名字（如 `collector-staging`）。dnslb 按 `dnslb:service=<服务名>` 标签认领云上的实例，两套部署用同一个名字时会互相把对方的机器当成自己的：孤儿清理和 `rebuildState()` 会删除对方的机器。`check()` 会列出带本服务标签、但状态库和本服务 DNS 中都没有的实例。
+- `service`：服务名，在同一个云账号内必须唯一，不同环境用不同的名字（如 `collector-staging`）。dnslb 按 `dnslb:service=<服务名>` 标签认领云上的实例，两套部署用同一个名字时会互相把对方的机器当成自己的：孤儿清理会删除对方的机器。`check()` 会列出带本服务标签、但状态库和本服务 DNS 中都没有的实例。
 - `pools`：`launch` 按顺序列出建机方式，前一种被明确拒绝（容量不足、配额等）自动用下一种；结果未知（超时、限流、5xx）时先在同一方式上确认，2 分钟后仍查不到实例才换下一种，避免在两处各建一台。使用 Route 53 时每个池对应一个 AWS 区域（`latency_region`，Linode 机房映射到地理上最近的 AWS 区域）；使用 Cloudflare 时不需要 `latency_region`，池只用于分区域建机和扩缩容。
 - 弹性 IP（仅 EC2）：在某个 launch 项里写 `'elastic_ip' => true`（默认 `false`），用这种方式建出的每台机器都会申请一个弹性 IP 并关联，DNS 记录用的就是它；不再分配 AWS 自动给的公网 IPv4（IPv6 不受影响）。节点删除时自动释放。详见「注意事项」中的「弹性 IP」。
 - `scaling.metrics`：PromQL 查询必须按节点返回，并带 `node_id` 标签，例如 `... by (node_id)`。
@@ -136,7 +136,7 @@ $lb->takeover();                                      // 替换现有记录，�
 
 ### 6. 监控控制器本身
 
-控制器挂掉时，健康检查和邮件通知也会停止，所以需要外部监控心跳。`tick` 和 `health` 每次正常运行结束都会发送心跳（`heartbeat` 配置）；`tick` 有步骤失败（例如 DNS 同步失败、状态库无法写入）时不发送。`tick` 和 `health` 要分别监控，否则其中一个停止时另一个的心跳会让监控保持正常：
+控制器挂掉时，健康检查和邮件通知也会停止，所以需要外部监控心跳。`tick` 和 `health` 每次正常运行结束都会发送心跳（`heartbeat` 配置）；`tick` 有步骤失败（例如 DNS 同步失败、状态库无法写入、新建的状态库还无法接管现有机器）时不发送。`tick` 和 `health` 要分别监控，否则其中一个停止时另一个的心跳会让监控保持正常：
 
 - **Grafana Cloud**：按示例配置推送 Influx 行协议 `dnslb_heartbeat,service=web,cmd=tick up=1`，然后建一条告警规则。指标名一般为 `dnslb_heartbeat_up`（measurement_field），可以先在 Explore 中确认。规则示例：
   ```
@@ -167,13 +167,13 @@ $lb = Dnslb::fromConfigFile('/etc/dnslb/web.php', ['logger' => $psrLogger]);   /
 | `rollout(?string $pool = null, int $batch = 1, bool $dryRun = false)` | `RolloutResult` | 发布新版本：用新机器逐台替换现有节点，由之后的 tick 逐步完成（见下方「发布新版本」）。`nodes` 为池 => 待替换节点，`warnings` 为需要注意的情况 |
 | `cancelRollout(?string $pool = null)` | — | 停止发布；已开始的替换继续完成，其余旧节点保持不变 |
 | `pause(?string $pool = null)` / `resume(?string $pool = null)` | — | 暂停 / 恢复自动增删机器（维护时用；健康检查和 DNS 摘除照常）。`resume` 同时解除连续启动失败造成的自动暂停；`$pool` 为 null 时作用于所有池 |
-| `rebuildState(bool $dryRun = false)` | `RebuildResult` | 状态库丢失后，根据云上实例和 DNS 记录重建，并记录 `state_rebuilt` 事件。`restored` 为恢复的节点，`warnings` 为需要确认的情况 |
+| `rebuildState(bool $dryRun = false)` | `RebuildResult` | 根据云上实例和 DNS 记录补充状态库中缺失的节点，并记录 `state_rebuilt` 事件。仍在 DNS 中且实例在运行的恢复为在线（`restored`）；其余带本服务标签的实例不写入状态库（`unmanaged`），留给孤儿巡检；`missing` 为 DNS 中有记录、云上找不到实例的节点 ID；`warnings` 为需要确认的情况。读不到 DNS 记录或有云厂商的实例列不出来时什么都不写（`complete` 为 false）。状态库是新建的时 tick 会自动做同样的事（见「注意事项」），从旧备份恢复状态库后才需要手动调用 |
 | `cleanupOrphans(bool $dryRun = true)` | `OrphanCleanupResult` | 删除孤儿实例：云上带本服务标签、但连续 15 分钟没有节点引用的实例（tick 每 10 分钟检查并告警，`status()` 的 `orphans` 中列出）。**默认只预览**，`orphans` 为将要删除的孤儿；传 false 删除，`terminated` / `failed` 为结果。节点仍在 DNS 中（状态库里却没有这个在线节点）、或读不到 DNS 记录时不删除，列在 `skipped`（实例 ID => 原因）。状态库从备份恢复后先 `rebuildState()`，不要直接删除。没有节点引用的弹性 IP（`orphan_address` 告警）也在这里释放：条目的 `isAddress()` 为 true，`instanceId` 是它的 allocation ID；仍关联着实例的弹性 IP 只有在该实例也于本次删除时才释放，否则列在 `skipped` |
 | `app()` | `Application` | 底层组件（高级用法），例如 `$lb->app()->nodes()->live()` |
 
 - 节点对象（`Wcore\Dnslb\State\Node`）的常用属性：`nodeId`、`pool`、`state`、`provider`、`providerRegion`、`instanceId`、`ipv4`、`ipv6`、`lastError`。
 - 参数错误抛出 `InvalidArgumentException`（例如池或节点不存在）；操作无法执行抛出 `Operations\OperationException`（例如节点不在线、替补建机失败）；外部服务异常原样抛出。
-- 修改节点的方法持有 tick 锁，不会与 `tick()` 或其他手动操作同时执行（最多等 60 秒）。
+- 修改节点的方法持有 tick 锁，不会与 `tick()` 或其他手动操作同时执行（最多等 60 秒）。状态库是新建的时，这些方法和 tick 一样先接管云上现有的机器；还无法确认现有机器时抛出 `OperationException`，不执行操作。
 - `$dryRun = true`：在状态库的内存副本上执行，云厂商写操作和 DNS 变更只记录日志，不修改任何东西。
 - `logger` 可以是任意 PSR-3 风格的 logger，消息带 `[dnslb:<操作>]` 前缀；不传时按配置的 `log` 段输出到标准输出或文件。
 - 每次调用都创建新的内部实例，`Dnslb` 对象可以在常驻进程中长期持有。
@@ -385,6 +385,14 @@ if ($preview->orphans !== [] && $this->confirm('确认删除这些实例、释�
 - **从 `dns.zones` 删除区域**（修改 `dns.name` 也一样）：dnslb 只管理配置中的区域，删掉的区域里的记录不会被清理，会一直指向当时的节点 IP。这些节点之后被删除时，dnslb 不会等它们从这个区域摘除，IP 被云厂商回收、分配给别人后，缓存或仍在解析这些记录的用户会访问到别人的机器。所以要先手动删除这个区域里 dnslb 的记录（或先把这个名称切到别处），再从配置中删除：
   - Route 53：先删对外名称下 SetIdentifier 以 `dnslb-` 开头的 latency 记录，再删池记录名（`pool_domain`）下 SetIdentifier 以 `<服务名>-` 开头的记录。
   - Cloudflare：删对外名称下备注以 `dnslb node <服务名>-` 开头的记录。
+- **状态库丢失 / 更换控制器机器**：状态库不需要备份或迁移。库是新建的时（文件不存在），tick 先按标签列出云上本服务的实例，并读取 DNS 记录：
+  - 仍在 DNS 中、实例在运行（或启动 / 重启中）、池在配置中的，恢复为在线节点，健康检查和扩缩容照常继续；不会按 `min` 重新建一批，DNS 记录不变。完成后发出 `state_adopted` 通知。
+  - 其余带本服务标签的实例（当时正在预热、排空、作为替补还没上线的，已停止的，池已从配置删除的）不接管也不删除，15 分钟后由孤儿巡检告警，确认后用 `cleanupOrphans()` 处理。
+  - DNS 中有记录、云上找不到实例的节点（控制器停摆期间被删除的）在下一次同步时摘除。实例只在配置的 `launch` 机房里查找：节点所在机房已从配置删除时也会被这样摘除，而实例仍在运行，需要手动处理。
+  - 读不到 DNS 记录、或有云厂商的实例列不出来（例如新机器上密钥配错）时什么都不做：不建机、不同步 DNS，现有记录保持不变，发出 `state_adoption_blocked` 严重告警（每 30 分钟重复），每个 tick 重试，期间 tick 不发心跳、health 不探测。修好密钥即可；确实不再使用的云厂商从 `launch` 配置中删除。
+  - 恢复不了的内容：冷却时间、暂停状态（`pause()`）、发布进度、排空计时、事件历史。发布到一半时丢失状态库，需要重新 `rollout()`。
+  - 计划内更换机器时，**先停掉旧机器上的调度，再启动新机器**：两台控制器各用一份状态库同时运行，会互相把对方的节点从 DNS 中删掉。
+  - 已有的状态库（包括从旧备份恢复的）不会触发自动接管；从备份恢复后手动调用 `rebuildState()`。
 - **改名或替换全部池**：建议先加新池，新节点上线后再删旧池。一次换掉全部池也不会断解析：没有可以发布的节点时，对外名称保留现有记录（发出 `dns_empty_held` 告警），旧节点继续服务到新节点上线后再切换。反过来，删掉全部池并不会让域名下线，记录和旧机器会一直保留，下线整个服务需要手动删除记录（删除后收到 `dns_empty_released`，排空开始计时，之后删除机器）。
 
 使用 Cloudflare 时：

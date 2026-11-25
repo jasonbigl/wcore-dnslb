@@ -91,7 +91,7 @@ PROVISIONING → BOOTING → WARMING → IN_SERVICE → DRAINING → TERMINATING
 ```
 
 - 先写数据库再调用云 API；实例以 node_id 命名并打标签，崩溃后可按标签找回。
-- 实例归属：列出实例只按 `dnslb:service=<服务名>` 标签过滤，没有这个标签的机器（手工建的、其他系统的）不会进入任何列表，也不会被删除。按节点 ID 找回时，EC2 用 `dnslb:node` 标签；Linode 用 label（账号内唯一），并核对节点 ID 与实例的服务、池标签一致，避免认领恰好同名的手工机器。服务名在同一云账号内必须唯一：两套部署用同一个服务名时标签相同，会互相把对方的机器当成孤儿或在 `rebuildState()` 中认领后排空删除；`check()` 列出带本服务标签、但状态库和本服务 DNS 中都没有的实例（`服务名冲突` 警告），孤儿告警和 `rebuildState()` 的警告中也提示这种可能。
+- 实例归属：列出实例只按 `dnslb:service=<服务名>` 标签过滤，没有这个标签的机器（手工建的、其他系统的）不会进入任何列表，也不会被删除。按节点 ID 找回时，EC2 用 `dnslb:node` 标签；Linode 用 label（账号内唯一），并核对节点 ID 与实例的服务、池标签一致，避免认领恰好同名的手工机器。服务名在同一云账号内必须唯一：两套部署用同一个服务名时标签相同，会互相把对方的机器当成孤儿（`cleanupOrphans()` 会删除）；`check()` 列出带本服务标签、但状态库和本服务 DNS 中都没有的实例（`服务名冲突` 警告），孤儿告警和 `rebuildState()` 的警告中也提示这种可能。
 - 节点 ID：`{service}-{pool}-{6位随机小写字母数字}`。
 - 健康状态与生命周期状态分开存储，v4 / v6 各自独立。节点在 IN_SERVICE（或 REPLACING）且该协议健康时，才有对应的 A / AAAA 记录。
 - 整池失败：`pool_failover_after` 时间内保留原有记录；超时后删除该区域 latency 记录，记录真正删除时记一条 `pool_withdrawn` 事件（info，不发邮件；缩容到 0 台、从配置删除池不是故障，不记录）。故障期间池内在线节点都没了（例如唯一的节点被停止、转入排空）仍算故障，有健康节点上线才发 `pool_recovered`；min 为 0 且没有待上线的节点时结束故障状态（`pool_recovered` 说明已没有节点，必须发出：否则已发的 `pool_down` 一直未恢复，同一池再次故障会被限频）。
@@ -102,6 +102,13 @@ PROVISIONING → BOOTING → WARMING → IN_SERVICE → DRAINING → TERMINATING
 - 池节点数超过 max 时，先取消尚未上线的节点（替补和被替换的节点算一台，一起移除），再按缩容顺序排空在线节点；从配置删除的池，在线节点全部排空。
 - 云厂商查询失败时不把任何节点视为丢失；新实例 10 分钟内查不到不算丢失（EC2 最终一致性）。
 - 删除还没有实例 ID 的节点时按节点 ID 查找；查不到时保持 TERMINATING、每个 tick 再查，进入 TERMINATING 满 10 分钟仍查不到才结束（建机结果未知时实例可能刚建出、暂时查不到）。
+- 新建的状态库先接管现有机器（`StateAdopter`）：状态库丢失、换了控制器机器时，机器和 DNS 记录都还在，空库不能当真（否则按 min 重新建一批，旧机器无人管理，新节点上线时 DNS 一次性从旧节点切过去）。
+  - 标记：建库（从版本 0 迁移、且库里没有节点）时在同一个事务里写入 meta `adoption_pending`，接管完成后删除。已有的库升级后没有这个键，行为不变；不需要新的表结构版本。
+  - tick 的第一步、以及修改节点的手动操作拿到 tick 锁之后调用 `ensure()`：没有标记时直接返回，不产生请求。有标记时读 DNS（`publishedNodeIds()`，所有区域的并集）并按配置的建机区域列出带本服务标签的实例：节点 ID 在 DNS 中、实例为 running / pending、池在配置中的写入为 IN_SERVICE（健康状态先置为健康，health 下一轮确认）；其余实例不写入，留给孤儿巡检（不自动删除）。完成后记录 `state_adopted`（warning）；什么都没找到（首次部署）只写日志。
+  - 读不到 DNS 或任何一个云厂商列表失败时什么都不写（只恢复一部分的话，下一次同步会把没列出来的节点摘掉），记录 `state_adoption_blocked`（critical，之后每 30 分钟重复，meta `adoption_blocked` 记开始时间、上次告警时间和原因）。tick 跳过到孤儿巡检为止的所有步骤，只发送通知、清理旧数据，不发心跳；手动操作抛 `OperationException`；下一个 tick 重试，没有超时放行。
+  - health 进程在标记存在期间整轮跳过：库里没有节点，同步 DNS 会误报 `dns_empty_held`。
+  - DNS 中有记录、云上找不到实例的节点不阻塞接管，在下一次同步时摘除（常见原因是停摆期间实例被删；也可能是所在机房已从 `launch` 配置删除、列不出来，这是按配置区域查找的固有限制）。
+  - 演练模式：状态文件不存在时内存库同样带标记，演练结果与真实运行一致；复制已有的库时以源库的标记为准。
 - 孤儿实例巡检：tick 每 10 分钟在所有建机区域（以及现有节点所在区域）列出带本服务标签的实例，与状态库比对；连续 15 分钟没有节点引用的实例告警一次（`orphan_instance`），`status()` 中列出。不自动删除（状态库从备份恢复时正常节点也会被当成孤儿），由 `cleanupOrphans()` 预览确认后删除。删除前读一次 DNS：节点 ID 仍在 DNS 中、而状态库里没有这个在线节点的实例跳过（可能正在服务，删除会让用户访问失败并释放仍被解析到的 IP）；状态库里有同 ID 在线节点时，DNS 中的记录属于那台，孤儿是换建机方式时多建的一台，照常删除；读不到 DNS 时全部跳过。
 - 建机结果未知（网络超时，或重试用尽后仍是限流 / 5xx，之前某次请求可能已经生效）时不切换到下一种方式，下次 tick 先按节点 ID 查找，查不到就用同一方式重发：EC2 用 ClientToken、Linode 用唯一 label 保证同一区域内不重复创建。同一方式结果未知超过 2 分钟、且按节点 ID 仍查不到实例时，才换下一种方式（期间每个 tick 查找并重发一次，至少连续两次查不到，远超 EC2 按标签查询的延迟）。
 - EC2 容量不足等错误虽以 5xx 返回，但不重试，立即换下一种建机方式。
@@ -163,7 +170,7 @@ PROVISIONING → BOOTING → WARMING → IN_SERVICE → DRAINING → TERMINATING
 只提供 PHP 调用（`Wcore\Dnslb\Dnslb`），不提供命令行。由调用方的调度器（例如 Laravel scheduler，需 `runInBackground()`）每分钟调用：
 
 - `health()`：进程内每 `interval` 秒一轮，约 55 秒后返回。每轮：探测 → 更新计数 → 冻结 / 整池判定 → DnsSync（有变化时）。结束时发心跳。
-- `tick()`：刷新实例状态 → 推进生命周期 → 自动修复 → 补足 min / 削减到 max → 按指标扩缩容 → 推进发布 → DnsSync → 发送告警邮件 → 清理旧数据 → 心跳。
+- `tick()`：状态库是新建的时先接管云上现有的机器（见第 4 节，未完成时跳过后面到 DnsSync 为止的步骤）→ 刷新实例状态 → 推进生命周期 → 自动修复 → 补足 min / 削减到 max → 按指标扩缩容 → 推进发布 → DnsSync → 发送告警邮件 → 清理旧数据 → 心跳。
 
 - 两者各自持有文件锁（上一次未结束时 health 最多等 15 秒，tick 最多等 30 秒）；DnsSync 另有一把共用锁，在锁内重新读取数据库计算期望状态，与 DNS 实际记录对比，只提交差异（Route 53 一轮的变更合并为一个原子批次；Cloudflare 见 3.1）。
 - 批次内的顺序保证每一步之后都合法：先建 / 改池记录 → 删 latency 记录 → 建 / 改 latency 记录 → 删池记录。新增也用 UPSERT，网络超时后自动重试不会失败。切换 `pool_routing` 时，该池按"摘下 latency → 删旧记录 → 建新记录 → 挂回 latency"处理。
@@ -172,7 +179,7 @@ PROVISIONING → BOOTING → WARMING → IN_SERVICE → DRAINING → TERMINATING
 - 锁和状态库都在本机，只能在一台机器上运行。
 - `pause()`：停止该池所有自动增删机器（补足 min、削减到 max、扩缩容、自动修复），健康检查和 DNS 摘除照常；`resume()` 同时解除连续启动失败造成的自动暂停。
 - `replace()`：手动替换不受自动修复开关和限频约束，也不会因旧节点健康而取消。
-- `rebuildState()`：只补充数据库中缺失的节点；在 DNS 中且运行中的实例恢复为在线，其余按排空处理。每次执行记录一条 `state_rebuilt` 事件。
+- `rebuildState()`：与新库自动接管是同一段逻辑（`StateAdopter`），只补充数据库中缺失的节点；在 DNS 中且实例为 running / pending 的恢复为在线，其余不写入、留给孤儿巡检（结果的 `unmanaged`）；结果不完整时什么都不写。每次执行记录一条 `state_rebuilt` 事件；完整执行后清除"新库"标记。
 - `$dryRun = true`：使用状态库的内存副本，云厂商写操作和 DNS 变更只记录日志，不修改任何东西。
 - 不做交互询问：`takeover(true)` 预览，`takeover()` 直接执行，确认由调用方负责。
 
@@ -182,7 +189,7 @@ PROVISIONING → BOOTING → WARMING → IN_SERVICE → DRAINING → TERMINATING
 - `pools`：上次扩容 / 缩容时间、超阈值开始时间、整池失败开始时间、暂停截止时间、连续预热失败次数、发布进度
 - `events`：审计日志
 - `alerts_sent`：告警限频
-- `meta`：全局冻结状态、对外名称保留状态等标记
+- `meta`：全局冻结状态、对外名称保留状态等标记；`adoption_pending`（新建的库，还没有接管云上现有的机器）、`adoption_blocked`（接管受阻的开始时间和原因）
 - `orphans`：孤儿实例、孤儿弹性 IP 巡检的记录（`kind`、首次发现时间、是否已告警）
 - 表结构版本记录在 `PRAGMA user_version`。版本 1 是首次发布时的完整结构；之后只能在末尾追加新版本（版本 2：`nodes.in_service_at`；版本 3：`nodes.elastic_ip`、`orphans.kind`）。旧版本的包拒绝打开更新的状态库，回退包版本时要先把 `user_version` 改回去（多出的列不影响旧版本）。tick、health 可能同时首次打开（或升级后首次打开）同一个文件，切换 WAL 和迁移在文件锁（`状态库路径.open.lock`）内进行。
 - 文件数据库使用 WAL + `synchronous = FULL`：每次提交都落盘，断电不会丢失已提交的建机记录。
@@ -203,7 +210,7 @@ src/
 ├── Dnslb.php           对外入口
 ├── Application.php     按配置组装组件
 ├── Config/             配置加载、校验、池级覆盖
-├── Operations/         手动操作（状态、检查、扩缩容、替换、发布、重建状态）
+├── Operations/         手动操作（状态、检查、扩缩容、替换、发布）
 ├── Http/               基于 curl 的 HTTP 客户端（可替换为假实现）
 ├── Aws/                SigV4、Route53 / Ec2 / Ses 客户端、限流重试
 ├── Provider/           ProviderInterface、Ec2Provider、LinodeProvider
@@ -212,7 +219,7 @@ src/
 ├── Dns/                DnsSync 接口、NodeSelector、Route 53 / Cloudflare 的记录规划与同步
 ├── Cloudflare/         Cloudflare API 客户端
 ├── Scaling/            ScalingPolicyInterface、StepPolicy
-├── Lifecycle/          建机、状态推进、自动修复、发布、孤儿实例巡检、user-data 渲染
+├── Lifecycle/          建机、状态推进、自动修复、发布、孤儿实例巡检、新库接管 / 重建状态、user-data 渲染
 ├── State/              SQLite、迁移、仓储
 ├── Notify/             事件记录、SES 邮件合并限频
 ├── Heartbeat/          心跳

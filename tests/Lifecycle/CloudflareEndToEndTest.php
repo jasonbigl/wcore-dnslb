@@ -186,9 +186,10 @@ final class CloudflareEndToEndTest extends TestCase
 
         $result = $fresh->lb(['aws' => $this->aws])->rebuildState();
 
-        self::assertCount(2, $result->restored);
+        self::assertCount(1, $result->restored);
         self::assertSame(Node::IN_SERVICE, $fresh->node('web-tokyo-a')->state);
-        self::assertSame(Node::DRAINING, $fresh->node('web-tokyo-b')->state, 'not in DNS');
+        self::assertNull($fresh->app->nodes()->find('web-tokyo-b'), 'not in DNS: left to the orphan sweep');
+        self::assertSame('i-b', $result->unmanaged[0]->id);
         $fresh->app->lock('tick')->release();
     }
 

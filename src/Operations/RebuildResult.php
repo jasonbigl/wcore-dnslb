@@ -2,17 +2,22 @@
 
 namespace Wcore\Dnslb\Operations;
 
+use Wcore\Dnslb\Provider\Instance;
 use Wcore\Dnslb\State\Node;
 
 /**
- * Dnslb::rebuildState() 的结果。
+ * Dnslb::rebuildState() 和新建状态库自动接管（Lifecycle\StateAdopter）的结果。
  */
 final class RebuildResult
 {
-    /** @var Node[] 补充到状态库的节点 */
+    /** @var Node[] 补充到状态库的节点（都恢复为在线） */
     public array $restored = [];
+    /** @var Instance[] 带本服务标签、但没有接管的实例（不在 DNS 中、已停止、池不在配置中等）：不写入状态库，留给孤儿巡检 */
+    public array $unmanaged = [];
+    /** @var string[] DNS 中有记录、云上却找不到实例的节点 ID：下一次同步时从 DNS 摘除 */
+    public array $missing = [];
     /** @var string[] 跳过或需要人工确认的情况 */
     public array $warnings = [];
-    /** 所有云厂商都成功列出了实例 */
+    /** 读到了 DNS 记录，所有云厂商也都成功列出了实例。为 false 时没有写入任何节点 */
     public bool $complete = true;
 }

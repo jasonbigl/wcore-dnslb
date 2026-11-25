@@ -99,6 +99,7 @@ final class StateTest extends TestCase
             $app = new Application(TestApp::config(['state' => $path]), 'tick', true, ['logger' => new NullLogger()]);
 
             self::assertNotNull($app->nodes()->find('web-tokyo-old'));
+            self::assertNull($app->meta()->get(Meta::ADOPTION_PENDING), 'it already has nodes: not a new database');
             self::assertSame($before, md5_file($path));
             $pdo = new \PDO('sqlite:' . $path);
             self::assertSame(0, (int) $pdo->query('PRAGMA user_version')->fetchColumn(), 'not migrated');
@@ -111,6 +112,70 @@ final class StateTest extends TestCase
                 unlink($file);
             }
         }
+    }
+
+    public function testNewDatabaseIsMarkedForAdoptionOnce(): void
+    {
+        self::assertSame('1', (new Meta($this->db))->get(Meta::ADOPTION_PENDING), 'in memory, e.g. a dry run before the state file exists');
+
+        $path = sys_get_temp_dir() . '/dnslb-new-' . bin2hex(random_bytes(4)) . '.sqlite';
+        try {
+            $meta = new Meta(Database::open($path));
+            self::assertSame('1', $meta->get(Meta::ADOPTION_PENDING));
+
+            // 接管完成后标记被删除，之后再打开不会重新加上
+            $meta->delete(Meta::ADOPTION_PENDING);
+            self::assertNull((new Meta(Database::open($path)))->get(Meta::ADOPTION_PENDING));
+        } finally {
+            foreach (glob($path . '*') ?: [] as $file) {
+                unlink($file);
+            }
+        }
+    }
+
+    public function testDatabaseFromAnEarlierVersionIsNotMarkedForAdoption(): void
+    {
+        $path = sys_get_temp_dir() . '/dnslb-upgrade-' . bin2hex(random_bytes(4)) . '.sqlite';
+        try {
+            // 上一个版本建的库：没有标记，升级后也不会有（正常运行的部署升级时什么都不变）
+            $pdo = new \PDO('sqlite:' . $path);
+            foreach (Schema::migrations() as $statements) {
+                foreach ($statements as $sql) {
+                    $pdo->exec($sql);
+                }
+            }
+            $pdo->exec('PRAGMA user_version = ' . count(Schema::migrations()));
+            unset($pdo);
+            self::assertNull((new Meta(Database::open($path)))->get(Meta::ADOPTION_PENDING), 'empty, but not new: e.g. scaled to zero');
+
+            unlink($path);
+            $pdo = new \PDO('sqlite:' . $path);
+            foreach (array_slice(Schema::migrations(), 0, 2) as $statements) {
+                foreach ($statements as $sql) {
+                    $pdo->exec($sql);
+                }
+            }
+            $pdo->exec('PRAGMA user_version = 2');
+            unset($pdo);
+            $db = Database::open($path);
+            self::assertSame(count(Schema::migrations()), $db->schemaVersion());
+            self::assertNull((new Meta($db))->get(Meta::ADOPTION_PENDING));
+        } finally {
+            foreach (glob($path . '*') ?: [] as $file) {
+                unlink($file);
+            }
+        }
+    }
+
+    public function testMemoryCopyHasTheSameAdoptionMarkAsItsSource(): void
+    {
+        self::assertSame('1', (new Meta($this->db->cloneToMemory()))->get(Meta::ADOPTION_PENDING), 'still new: the dry run previews the adoption');
+
+        (new Meta($this->db))->delete(Meta::ADOPTION_PENDING);
+        (new Meta($this->db))->set('frozen_v4', '100');
+        $copy = new Meta($this->db->cloneToMemory());
+        self::assertNull($copy->get(Meta::ADOPTION_PENDING), 'already adopted: the dry run must not adopt again');
+        self::assertSame('100', $copy->get('frozen_v4'));
     }
 
     public function testNodesOnlineBeforeTheUpgradeCountAsSettled(): void

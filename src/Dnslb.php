@@ -13,7 +13,6 @@ use Wcore\Dnslb\Operations\OrphanCleanupResult;
 use Wcore\Dnslb\Operations\RebuildResult;
 use Wcore\Dnslb\Operations\RolloutResult;
 use Wcore\Dnslb\Operations\ScaleResult;
-use Wcore\Dnslb\Operations\StateRebuilder;
 use Wcore\Dnslb\Operations\StatusReport;
 use Wcore\Dnslb\State\Node;
 use Wcore\Dnslb\Support\Logger;
@@ -230,13 +229,18 @@ final class Dnslb
     }
 
     /**
-     * 根据云厂商实例和 DNS 记录重建状态库（只补充缺失的节点）。
+     * 根据云厂商实例和 DNS 记录重建状态库：只补充缺失的节点，仍在 DNS 中且实例在运行的恢复为在线。
+     * 其余带本服务标签的实例不写入状态库（列在结果的 unmanaged 中），留给孤儿巡检，确认后用 cleanupOrphans() 处理。
+     * 读不到 DNS 记录、或有云厂商的实例列不出来时什么都不写（结果的 complete 为 false）。
+     *
+     * 状态库是新建的时（丢失、换了控制器机器），tick 和下面这些修改节点的方法会先自动做同样的事，不需要手动调用；
+     * 从旧备份恢复状态库之后才需要手动调用。
      */
     public function rebuildState(bool $dryRun = false): RebuildResult
     {
         $app = $this->app('rebuild-state', $dryRun);
         return $app->exclusive(static function () use ($app): RebuildResult {
-            return (new StateRebuilder($app))->rebuild();
+            return $app->stateAdopter()->rebuild();
         });
     }
 
@@ -260,14 +264,22 @@ final class Dnslb
     }
 
     /**
-     * 持有 tick 锁执行节点操作。
+     * 持有 tick 锁执行节点操作。状态库是新建的时先接管云上现有的机器（同 tick）：在空的状态库上操作会重复建机。
      *
      * @return mixed
+     * @throws OperationException 状态库是新建的，而云上现有的机器还无法确认
      */
     private function withNodes(string $name, bool $dryRun, callable $operation)
     {
         $app = $this->app($name, $dryRun);
         return $app->exclusive(static function () use ($app, $operation) {
+            if (!$app->stateAdopter()->ensure()) {
+                $blocked = $app->stateAdopter()->blocked();
+                throw new OperationException(
+                    '状态库是新建的，还无法确认云上现有的机器' . ($blocked === null ? '' : "（{$blocked['reason']}）")
+                    . '，确认之前不能执行操作；tick 每次运行都会重试'
+                );
+            }
             return $operation(new NodeOperations($app));
         });
     }

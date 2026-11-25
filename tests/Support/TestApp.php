@@ -7,6 +7,7 @@ use Wcore\Dnslb\Config\Config;
 use Wcore\Dnslb\Provider\ProviderInterface;
 use Wcore\Dnslb\Dnslb;
 use Wcore\Dnslb\State\Database;
+use Wcore\Dnslb\State\Meta;
 use Wcore\Dnslb\State\Node;
 
 /**
@@ -23,11 +24,11 @@ final class TestApp
 
     /**
      * @param bool $cloudflare 使用 Cloudflare DNS（池不带 latency_region）
-     */
-    /**
      * @param string|null $consoleDir 预热失败时保存串口输出的目录（默认不保存）
+     * @param bool $newState 保留"新库"标记（Meta::ADOPTION_PENDING）：第一次 tick 会先接管云上现有的机器。
+     *                       默认去掉，相当于已经运行过的状态库
      */
-    public function __construct(array $overrides = [], bool $cloudflare = false, ?string $consoleDir = null)
+    public function __construct(array $overrides = [], bool $cloudflare = false, ?string $consoleDir = null, bool $newState = false)
     {
         $this->network = new FakeNetwork();
         $this->transport = (new FakeTransport())->handle($this->network);
@@ -38,9 +39,18 @@ final class TestApp
             'transport' => $this->transport,
             'clock' => $this->clock,
             'logger' => $this->logger,
-            'database' => Database::open(':memory:'),
+            'database' => self::database($newState),
             'console_dir' => $consoleDir,
         ]);
+    }
+
+    public static function database(bool $newState = false): Database
+    {
+        $database = Database::open(':memory:');
+        if (!$newState) {
+            $database->execute('DELETE FROM meta WHERE key = ?', [Meta::ADOPTION_PENDING]);
+        }
+        return $database;
     }
 
     public static function config(array $overrides = [], bool $cloudflare = false): Config

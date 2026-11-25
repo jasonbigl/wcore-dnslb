@@ -62,6 +62,7 @@ final class OperationsTest extends TestCase
             'ipv6' => true,
         ], $status['dns']);
         self::assertSame([['flag' => 'frozen', 'family' => 'v4', 'since' => $t->clock->now() - 120]], $status['flags']);
+        self::assertSame(['adoption_pending' => false, 'adoption_blocked' => null], $status['state']);
 
         [$tokyo, $frankfurt] = $status['pools'];
         self::assertSame('tokyo', $tokyo['name']);
@@ -295,13 +296,17 @@ final class OperationsTest extends TestCase
         $result = $this->lb->rebuildState();
 
         self::assertTrue($result->complete);
-        self::assertSame(['web-tokyo-a', 'web-tokyo-b', 'web-tokyo-c'], array_map(static function (Node $n) {
+        self::assertSame(['web-tokyo-a', 'web-tokyo-b'], array_map(static function (Node $n) {
             return $n->nodeId;
         }, $result->restored));
+        self::assertSame(['i-c', 'i-x'], array_map(static function (Instance $i) {
+            return $i->id;
+        }, $result->unmanaged), 'tagged but not adopted: left to the orphan sweep');
+        self::assertSame([], $result->missing);
         self::assertCount(2, $result->warnings);
         $warnings = implode("\n", $result->warnings);
-        self::assertStringContainsString('i-x 没有节点 ID', $warnings);
-        self::assertStringContainsString('web-tokyo-c）不在 app.example.com 的 DNS 记录中，按排空处理（drain.max 后删除）；如果同一云账号里有另一套部署使用了相同的服务名', $warnings);
+        self::assertStringContainsString('i-x 没有节点 ID，未接管', $warnings);
+        self::assertStringContainsString('web-tokyo-c）不在 app.example.com 的 DNS 记录中，未接管，留给孤儿巡检；如果同一云账号里有另一套部署使用了相同的服务名', $warnings);
         $a = $this->t->node('web-tokyo-a');
         self::assertSame(Node::IN_SERVICE, $a->state);
         self::assertSame('i-a', $a->instanceId);
@@ -309,15 +314,52 @@ final class OperationsTest extends TestCase
         self::assertSame(1600000000, $a->createdAt);
         self::assertFalse($a->elasticIp);
         self::assertTrue($this->t->node('web-tokyo-b')->elasticIp, 'its elastic IP is released when the node ends');
-        self::assertSame(Node::DRAINING, $this->t->node('web-tokyo-c')->state, 'not in DNS: drained');
+        self::assertNull($this->t->app->nodes()->find('web-tokyo-c'), 'not in DNS: not written, so never drained or deleted by dnslb');
+        self::assertSame([], $this->aws->callsMatching('terminate'));
         $event = $this->t->app->events()->recent(1)[0];
         self::assertSame('state_rebuilt', $event->type);
-        self::assertSame('重建状态库：补充 3 个节点（2 个在线，1 个按排空处理），2 条需要确认', $event->message);
-        self::assertSame(['web-tokyo-a', 'web-tokyo-b', 'web-tokyo-c'], $event->context['nodes']);
+        self::assertSame('重建状态库：补充 2 个在线节点，2 台带标签的实例未接管（留给孤儿巡检），2 条需要确认', $event->message);
+        self::assertSame(['web-tokyo-a', 'web-tokyo-b'], $event->context['nodes']);
+        self::assertSame(['aws/ap-northeast-1/i-c', 'aws/ap-northeast-1/i-x'], $event->context['unmanaged']);
 
         self::assertSame([], $this->lb->rebuildState()->restored);
-        self::assertSame('重建状态库：补充 0 个节点（0 个在线，0 个按排空处理），1 条需要确认', $this->t->app->events()->recent(1)[0]->message, 'every run is audited');
+        self::assertSame('重建状态库：补充 0 个在线节点，2 台带标签的实例未接管（留给孤儿巡检），2 条需要确认', $this->t->app->events()->recent(1)[0]->message, 'every run is audited');
         self::assertFalse($this->t->app->dnsSync()->sync()->hasChanges(), 'restored state matches DNS');
+    }
+
+    public function testRebuildStateWritesNothingFromAPartialPicture(): void
+    {
+        $this->t->addNode('web-tokyo-a', 'tokyo', Node::IN_SERVICE, '10.0.0.1');
+        $this->t->app->dnsSync()->sync();
+        $route53 = $this->t->network->route53;
+        $this->useApp(new TestApp(['dns' => ['ipv6' => false], 'pools' => ['tokyo' => ['min' => 1, 'max' => 3], 'frankfurt' => ['min' => 0]]]));
+        $this->t->network->route53 = $route53;
+        $this->aws->instances['i-a'] = new Instance('aws', 'i-a', 'ap-northeast-1', Instance::RUNNING, '10.0.0.1', null, 'web-tokyo-a', [
+            'dnslb:service' => 'web',
+            'dnslb:pool' => 'tokyo',
+            'dnslb:node' => 'web-tokyo-a',
+        ]);
+
+        // 云厂商的实例列不出来：只恢复一部分的话，下一次 DNS 同步会把没列出来的节点摘掉
+        $this->aws->listFails = true;
+        $result = $this->lb->rebuildState();
+        self::assertFalse($result->complete);
+        self::assertSame([], $result->restored);
+        self::assertSame(['无法列出 aws 的实例：API unavailable'], $result->warnings);
+        self::assertSame([], $this->t->app->nodes()->live());
+        self::assertSame('重建状态库：补充 0 个在线节点，1 条需要确认；DNS 记录或部分云厂商的实例未能读取，没有写入任何节点', $this->t->app->events()->recent(1)[0]->message);
+
+        // 读不到 DNS 记录：每台实例看起来都不在 DNS 中
+        $this->aws->listFails = false;
+        $route53->denied = true;
+        $result = $this->lb->rebuildState();
+        self::assertFalse($result->complete);
+        self::assertSame([], $result->unmanaged);
+        self::assertStringStartsWith('读不到 app.example.com 的 DNS 记录：', $result->warnings[0]);
+        self::assertSame([], $this->t->app->nodes()->live());
+
+        $route53->denied = false;
+        self::assertCount(1, $this->lb->rebuildState()->restored);
     }
 
     public function testCheckReport(): void

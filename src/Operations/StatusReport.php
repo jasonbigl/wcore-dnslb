@@ -27,6 +27,7 @@ final class StatusReport
      * @return array{
      *   service: string,
      *   dns: array{provider: string, zones: array<array{name: string, zone_id: string, takeover_pending: bool}>, routing: string, ipv6: bool},
+     *   state: array{adoption_pending: bool, adoption_blocked: array{since: int, reason: string}|null},
      *   flags: array<array{flag: string, family: string, since: int}>,
      *   pools: array<array<string,mixed>>,
      *   orphans: array<array{kind: string, provider: string, region: string, instance_id: string, node_id: ?string, first_seen_at: int}>,
@@ -126,6 +127,12 @@ final class StatusReport
                 // Route 53：池内路由方式（multivalue / weighted）；Cloudflare：proxied / dns-only
                 'routing' => $config->dns->isCloudflare() ? ($config->dns->proxied ? 'proxied' : 'dns-only') : $config->dns->poolRouting,
                 'ipv6' => $config->dns->ipv6,
+            ],
+            // 状态库是新建的、还没有接管云上现有的机器（由 tick 完成，见 Lifecycle\StateAdopter）；
+            // adoption_blocked 不为 null 时接管受阻，tick 在此期间不建机、不同步 DNS
+            'state' => [
+                'adoption_pending' => $app->stateAdopter()->pending(),
+                'adoption_blocked' => $app->stateAdopter()->blocked(),
             ],
             'flags' => $flags,
             'pools' => $pools,

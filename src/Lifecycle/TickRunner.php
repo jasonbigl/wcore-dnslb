@@ -16,9 +16,10 @@ use Wcore\Dnslb\Support\Logger;
 
 /**
  * tick 命令的完整流程：
- * 推进节点生命周期 → 自动修复 → 维持 min / max → 按指标扩缩容 → 推进发布 → 同步 DNS → 孤儿实例巡检（每 10 分钟）
- * → 发送通知 → 清理旧数据 → 心跳。
+ * 状态库是新建的时先接管云上现有的机器（StateAdopter）→ 推进节点生命周期 → 自动修复 → 维持 min / max
+ * → 按指标扩缩容 → 推进发布 → 同步 DNS → 孤儿实例巡检（每 10 分钟）→ 发送通知 → 清理旧数据 → 心跳。
  * 每一步独立处理异常，某一步失败不影响后续步骤；有步骤失败时不发送心跳。
+ * 例外：接管没有完成时，到孤儿巡检为止的步骤全部跳过（空的状态库不能当真），只发送通知和清理旧数据。
  */
 final class TickRunner
 {
@@ -27,6 +28,7 @@ final class TickRunner
     private const EVENT_RETENTION = 30 * 86400;
     private const TERMINATED_RETENTION = 7 * 86400;
 
+    private StateAdopter $adopter;
     private Reconciler $reconciler;
     private AutoHealer $autoHealer;
     private Scaler $scaler;
@@ -45,6 +47,7 @@ final class TickRunner
     private int $failedSteps = 0;
 
     public function __construct(
+        StateAdopter $adopter,
         Reconciler $reconciler,
         AutoHealer $autoHealer,
         Scaler $scaler,
@@ -61,6 +64,7 @@ final class TickRunner
         Clock $clock,
         Logger $logger
     ) {
+        $this->adopter = $adopter;
         $this->reconciler = $reconciler;
         $this->autoHealer = $autoHealer;
         $this->scaler = $scaler;
@@ -95,32 +99,16 @@ final class TickRunner
         try {
             $this->failedSteps = 0;
             $this->metrics->clearCache();
-            $lost = $this->step('advance nodes', function (): array {
-                return $this->reconciler->advanceNodes();
-            }) ?? [];
-            $this->step('auto-heal', function () use ($lost): void {
-                $this->autoHealer->run($lost);
+            $adopted = $this->step('adopt existing instances', function (): bool {
+                return $this->adopter->ensure();
             });
-            $this->step('maintain pool sizes', function (): void {
-                $this->reconciler->enforcePoolSizes();
-            });
-            $this->step('scale', function (): void {
-                $this->scaler->run();
-            });
-            $this->step('rollout', function (): void {
-                $this->rollout->run();
-            });
-            $this->step('sync DNS', function () use ($dryRun): void {
-                try {
-                    $this->dnsSync->sync($dryRun);
-                } catch (\Throwable $e) {
-                    $this->events->warning('dns_sync_failed', 'DNS 同步失败：' . $e->getMessage());
-                    throw $e;
-                }
-            });
-            $this->step('find orphan instances', function (): void {
-                $this->orphans->track();
-            });
+            if ($adopted === true) {
+                $this->manageNodes($dryRun);
+            } elseif ($adopted === false) {
+                // 状态库是新建的，云上现有的机器还没有确认：空库不能当真，本轮不建机、不同步 DNS、不查孤儿，下一个 tick 再试
+                $this->failedSteps++;
+                $this->logger->warning('Existing instances are not adopted yet; skipping node management, DNS sync and the orphan sweep');
+            }
 
             if (!$dryRun) {
                 if ($this->notifier !== null) {
@@ -144,6 +132,39 @@ final class TickRunner
         } finally {
             $this->lock->release();
         }
+    }
+
+    /**
+     * 推进节点生命周期 → 自动修复 → 维持 min / max → 按指标扩缩容 → 推进发布 → 同步 DNS → 孤儿实例巡检。
+     */
+    private function manageNodes(bool $dryRun): void
+    {
+        $lost = $this->step('advance nodes', function (): array {
+            return $this->reconciler->advanceNodes();
+        }) ?? [];
+        $this->step('auto-heal', function () use ($lost): void {
+            $this->autoHealer->run($lost);
+        });
+        $this->step('maintain pool sizes', function (): void {
+            $this->reconciler->enforcePoolSizes();
+        });
+        $this->step('scale', function (): void {
+            $this->scaler->run();
+        });
+        $this->step('rollout', function (): void {
+            $this->rollout->run();
+        });
+        $this->step('sync DNS', function () use ($dryRun): void {
+            try {
+                $this->dnsSync->sync($dryRun);
+            } catch (\Throwable $e) {
+                $this->events->warning('dns_sync_failed', 'DNS 同步失败：' . $e->getMessage());
+                throw $e;
+            }
+        });
+        $this->step('find orphan instances', function (): void {
+            $this->orphans->track();
+        });
     }
 
     /**

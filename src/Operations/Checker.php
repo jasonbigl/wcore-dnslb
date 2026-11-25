@@ -35,6 +35,8 @@ final class Checker
             return "{$config->statePath}（表结构版本 {$this->app->database()->schemaVersion()}）";
         });
 
+        $this->checkAdoption();
+
         $this->attempt('user-data 模板', function () use ($config): string {
             $pool = reset($config->pools);
             $rendered = $this->app->userDataRenderer()->render([
@@ -68,6 +70,32 @@ final class Checker
             }
         }
         return $this->report;
+    }
+
+    /**
+     * 状态库是新建的：说明 tick 会先接管云上现有的机器；接管受阻时给出原因。
+     */
+    private function checkAdoption(): void
+    {
+        try {
+            $adopter = $this->app->stateAdopter();
+            if (!$adopter->pending()) {
+                return;
+            }
+            $blocked = $adopter->blocked();
+        } catch (\Throwable $e) {
+            // 状态库打不开，上一项已经报告
+            return;
+        }
+        if ($blocked === null) {
+            $this->report->add(CheckItem::OK, '状态库接管', '状态库是新建的：tick 会先接管云上仍在 DNS 中的本服务机器（没有则照常建机），再做其他事');
+            return;
+        }
+        $this->report->add(CheckItem::WARN, '状态库接管', sprintf(
+            '状态库是新建的，自 %s 起无法确认云上现有的机器：%s。确认之前 tick 不建机、不同步 DNS',
+            date('Y-m-d H:i:s', $blocked['since']),
+            $blocked['reason']
+        ));
     }
 
     private function checkDns(): void
@@ -108,7 +136,7 @@ final class Checker
 
     /**
      * 云上带本服务标签、但状态库和本服务的 DNS 记录里都没有的实例：可能是孤儿，也可能是同一云账号里另一套部署用了相同的服务名
-     * （标签相同，孤儿清理和 rebuildState() 会把它的机器当成本服务的删除）。
+     * （标签相同，孤儿清理会把它的机器当成本服务的删除）。
      */
     private function checkServiceName(): void
     {
@@ -149,7 +177,7 @@ final class Checker
         }
         $this->report->add(CheckItem::WARN, $name, sprintf(
             '%d 台带 dnslb:service=%s 标签的实例既不在状态库、也不在 %s 的 DNS 记录中：%s。'
-            . '如果是同一云账号里另一套部署使用了相同的服务名，请给本服务换一个名字，否则孤儿清理和 rebuildState() 会把它们当成本服务的机器删除；'
+            . '如果是同一云账号里另一套部署使用了相同的服务名，请给本服务换一个名字，否则孤儿清理会把它们当成本服务的机器删除；'
             . '如果是本服务遗留的孤儿，用 Dnslb::cleanupOrphans() 预览后删除',
             count($unknown),
             $config->service,

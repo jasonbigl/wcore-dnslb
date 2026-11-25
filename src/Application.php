@@ -27,6 +27,7 @@ use Wcore\Dnslb\Lifecycle\OrphanTracker;
 use Wcore\Dnslb\Lifecycle\Provisioner;
 use Wcore\Dnslb\Lifecycle\Reconciler;
 use Wcore\Dnslb\Lifecycle\Rollout;
+use Wcore\Dnslb\Lifecycle\StateAdopter;
 use Wcore\Dnslb\Lifecycle\TickRunner;
 use Wcore\Dnslb\Lifecycle\UserDataRenderer;
 use Wcore\Dnslb\Lifecycle\WarmingPromoter;
@@ -243,7 +244,8 @@ final class Application
             $this->logger(),
             $this->config->healthCheck->interval,
             $this->heartbeat(),
-            new WarmingPromoter($this->reconciler(), $this->lock('tick'), $this->logger())
+            new WarmingPromoter($this->reconciler(), $this->lock('tick'), $this->logger()),
+            $this->stateAdopter()
         );
     }
 
@@ -405,9 +407,27 @@ final class Application
         );
     }
 
+    /**
+     * 状态库是新建的时接管云上现有的机器；Dnslb::rebuildState() 也通过它执行。
+     */
+    public function stateAdopter(): StateAdopter
+    {
+        return $this->instances[StateAdopter::class] ??= new StateAdopter(
+            $this->config,
+            $this->providers(),
+            $this->dnsSync(),
+            $this->nodes(),
+            $this->meta(),
+            $this->eventRecorder(),
+            $this->clock(),
+            $this->logger()
+        );
+    }
+
     public function tickRunner(): TickRunner
     {
         return $this->instances[TickRunner::class] ??= new TickRunner(
+            $this->stateAdopter(),
             $this->reconciler(),
             $this->autoHealer(),
             $this->scaler(),

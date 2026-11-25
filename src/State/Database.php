@@ -69,6 +69,8 @@ final class Database
     public function cloneToMemory(): self
     {
         $copy = self::open(':memory:');
+        // 内存库是刚建的，带"新库"标记（Meta::ADOPTION_PENDING）：以源库的内容为准
+        $copy->execute('DELETE FROM meta');
         // 在一个读事务中复制，得到各表一致的快照
         $this->pdo->exec('BEGIN');
         try {
@@ -84,6 +86,10 @@ final class Database
             }
         } finally {
             $this->pdo->exec('COMMIT');
+        }
+        if ($this->schemaVersion() === 0) {
+            // 源库还没有迁移过：真正打开时才判断它是不是新库，这里按同样的规则判断
+            $copy->markNew();
         }
         return $copy;
     }
@@ -159,6 +165,17 @@ final class Database
         return $pdo;
     }
 
+    /**
+     * 新建的库（里面还没有任何节点）做上标记：之后先接管云上现有的机器再做别的，见 Lifecycle\StateAdopter。
+     * 状态库丢失、换了控制器机器时，机器和 DNS 记录都还在。
+     */
+    private function markNew(): void
+    {
+        if ($this->fetchOne('SELECT 1 FROM nodes LIMIT 1') === null) {
+            $this->execute('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [Meta::ADOPTION_PENDING, '1']);
+        }
+    }
+
     private function migrate(): void
     {
         $migrations = Schema::migrations();
@@ -171,6 +188,10 @@ final class Database
             $this->transaction(function () use ($migrations, $version): void {
                 foreach ($migrations[$version - 1] as $sql) {
                     $this->pdo->exec($sql);
+                }
+                if ($version === 1) {
+                    // 和建表在同一个事务里；已有的库不会再执行版本 1
+                    $this->markNew();
                 }
                 $this->pdo->exec('PRAGMA user_version = ' . $version);
             });
