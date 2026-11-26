@@ -130,6 +130,23 @@ final class OrphanTrackerTest extends TestCase
         $this->t->app->lock('tick')->release();
     }
 
+    public function testCleanupCanBeLimitedToWhatWasPreviewed(): void
+    {
+        $this->t->app->orphanTracker()->track(true);
+        $this->t->clock->advance(900);
+        $lb = $this->t->lb(['aws' => $this->aws]);
+        self::assertSame(['i-dup', 'i-lost'], self::ids($lb->cleanupOrphans()->orphans));
+
+        // 删除时会重新认定孤儿：只确认过 i-dup 的话，i-lost 留到下一次预览
+        $result = $lb->cleanupOrphans(false, ['i-dup']);
+
+        self::assertSame(['i-dup'], self::ids($result->terminated));
+        self::assertSame(['terminate i-dup'], $this->aws->callsMatching('terminate'));
+        self::assertStringContainsString('不在确认过的列表中', $result->skipped['i-lost']);
+        self::assertSame(['i-lost'], array_column($lb->status()['orphans'], 'instance_id'), 'still there for the next preview');
+        $this->t->app->lock('tick')->release();
+    }
+
     public function testCleanupSkipsInstancesWhoseNodeIsStillInDns(): void
     {
         // 状态库里没有的节点仍在 DNS 中（例如状态库从备份恢复）；状态库里有的 web-tokyo-a 也在 DNS 中

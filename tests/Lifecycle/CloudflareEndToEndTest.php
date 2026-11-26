@@ -193,6 +193,34 @@ final class CloudflareEndToEndTest extends TestCase
         $fresh->app->lock('tick')->release();
     }
 
+    public function testNewStateAdoptsNodesPublishedInCloudflare(): void
+    {
+        $config = ['dns' => ['ipv6' => false], 'pools' => ['tokyo' => ['min' => 2], 'frankfurt' => ['min' => 1]]];
+        foreach (['tokyo-a' => '10.0.0.1', 'tokyo-b' => '10.0.0.2', 'frankfurt-a' => '10.0.1.1'] as $name => $ip) {
+            [$pool] = explode('-', $name);
+            $this->t->addNode("web-{$name}", $pool, Node::IN_SERVICE, $ip);
+            $this->aws->instances["i-{$name}"] = new Instance('aws', "i-{$name}", $pool === 'tokyo' ? 'ap-northeast-1' : 'eu-central-1', Instance::RUNNING, $ip, null, "web-{$name}", [
+                'dnslb:service' => 'web',
+                'dnslb:pool' => $pool,
+                'dnslb:node' => "web-{$name}",
+            ]);
+        }
+        $this->t->app->dnsSync()->sync();
+        $published = $this->contents();
+        self::assertCount(3, $published);
+
+        // 状态库丢失：新建的库，Cloudflare 上的记录和云上的实例都还在
+        $fresh = new TestApp($config, true, null, true);
+        $fresh->network->cloudflare = $this->t->network->cloudflare;
+        self::assertTrue($fresh->lb(['aws' => $this->aws])->tick());
+
+        self::assertSame(['state_adopted'], $fresh->eventTypes());
+        self::assertCount(3, $fresh->app->nodes()->live());
+        self::assertSame([], $this->aws->callsMatching('create'));
+        self::assertSame($published, $this->contents(), 'records are left as they were');
+        $fresh->app->lock('tick')->release();
+    }
+
     /**
      * @return string[] 对外域名下的记录，例如 "A 10.0.0.1"
      */

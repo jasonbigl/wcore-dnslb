@@ -122,11 +122,16 @@ final class Dnslb
      *
      * @param string|null $name 只接管这个对外名称（dns.zones 中的 name）
      * @throws \RuntimeException 还没有任何池有在线节点时拒绝接管
+     * @throws OperationException 状态库是新建的，tick 还没有接管云上现有的机器
      * @throws \InvalidArgumentException $name 不是配置的对外名称
      */
     public function takeover(bool $dryRun = false, ?string $name = null): SyncResult
     {
         $app = $this->app('takeover', $dryRun);
+        if ($app->stateAdopter()->pending()) {
+            // 接管域名按状态库里的节点计算记录，库里没有的节点的记录会被删除；这里不持有 tick 锁，所以不替 tick 接管
+            throw new OperationException('状态库是新建的，云上现有的机器还没有接管：等 tick 完成之后再接管域名（见 status() 的 state）');
+        }
         return $app->dnsSync()->takeover($app->isDryRun(), $name);
     }
 
@@ -220,11 +225,17 @@ final class Dnslb
      * 状态库从备份恢复后不要直接删除：备份之后创建的正常节点也会被当成孤儿，应先 rebuildState()。
      *
      * 没有节点引用的弹性 IP（launch 的 elastic_ip）同样在这里释放；仍关联着实例的，只有该实例也在本次删除时才释放。
+     *
+     * 删除时会重新认定一次孤儿，预览之后才满 15 分钟的实例也在其中。要保证只删除确认过的那一批，
+     * 把预览结果里的 ID 传给 $only：`cleanupOrphans(false, array_column($preview->orphans, 'instanceId'))`，
+     * 其余的列在 skipped 中，下次预览时再确认。
+     *
+     * @param string[]|null $only 只处理这些实例 ID / 弹性 IP 的 allocation ID；null 表示处理所有已认定的孤儿
      */
-    public function cleanupOrphans(bool $dryRun = true): OrphanCleanupResult
+    public function cleanupOrphans(bool $dryRun = true, ?array $only = null): OrphanCleanupResult
     {
-        return $this->withNodes('cleanup-orphans', $dryRun, static function (NodeOperations $ops): OrphanCleanupResult {
-            return $ops->cleanupOrphans();
+        return $this->withNodes('cleanup-orphans', $dryRun, static function (NodeOperations $ops) use ($only): OrphanCleanupResult {
+            return $ops->cleanupOrphans($only);
         });
     }
 

@@ -9,6 +9,7 @@ use Wcore\Dnslb\Operations\RebuildResult;
 use Wcore\Dnslb\Provider\Instance;
 use Wcore\Dnslb\Provider\ProviderInterface;
 use Wcore\Dnslb\Provider\ProviderRegistry;
+use Wcore\Dnslb\State\Database;
 use Wcore\Dnslb\State\Meta;
 use Wcore\Dnslb\State\Node;
 use Wcore\Dnslb\State\NodeRepository;
@@ -26,14 +27,18 @@ use Wcore\Dnslb\Support\Logger;
  * - 只补充状态库中没有的节点，不修改已有节点；
  * - 仍在 DNS 中、实例在运行（或启动 / 重启中）、池在配置中的，恢复为在线，健康状态由 health 进程下一轮重新确认；
  * - 其余带本服务标签的实例不写入状态库，留给孤儿巡检告警，由人确认后用 Dnslb::cleanupOrphans() 处理；
- * - 读不到 DNS 记录、或有云厂商的实例列不出来时什么都不写：只恢复一部分的话，下一次 DNS 同步会把没列出来的
- *   旧节点从记录中删掉。
+ * - 无法确认现有机器时什么都不写（结果的 complete 为 false）：读不到 DNS 记录、有云厂商的实例列不出来
+ *   （只恢复一部分的话，下一次 DNS 同步会把没列出来的旧节点从记录中删掉），或同一个节点 ID 有两台都能接管的实例；
+ * - 写入节点和清除"新库"标记在同一个事务里，不会留下只写了一部分的状态库。
+ *
+ * 管不到的情况：云厂商的列表调用成功、但没有返回这些机器（凭证属于别的账号或权限受限、配置里少了机房）。
+ * 这时 DNS 中的节点只能当作"实例已被删除"，不会拦下来；找不到的节点多于找到的时，state_adopted 记为 critical。
  *
  * 调用方负责持有 tick 锁（pending() / blocked() 除外）。
  */
 final class StateAdopter
 {
-    /** 接管受阻期间，每隔这么久重复告警一次 */
+    /** 接管受阻期间，每隔这么久重复记录一次事件（邮件另受 notify.throttle 限频） */
     public const REMIND_AFTER = 1800;
     private const META_BLOCKED = 'adoption_blocked';
     /** 在线节点只有实例停止或消失才算丢失（Reconciler::checkServing），启动 / 重启 / 迁移中的照常接管 */
@@ -42,6 +47,7 @@ final class StateAdopter
     private Config $config;
     private ProviderRegistry $providers;
     private DnsSync $dnsSync;
+    private Database $database;
     private NodeRepository $nodes;
     private Meta $meta;
     private EventRecorder $events;
@@ -52,6 +58,7 @@ final class StateAdopter
         Config $config,
         ProviderRegistry $providers,
         DnsSync $dnsSync,
+        Database $database,
         NodeRepository $nodes,
         Meta $meta,
         EventRecorder $events,
@@ -61,6 +68,7 @@ final class StateAdopter
         $this->config = $config;
         $this->providers = $providers;
         $this->dnsSync = $dnsSync;
+        $this->database = $database;
         $this->nodes = $nodes;
         $this->meta = $meta;
         $this->events = $events;
@@ -97,10 +105,11 @@ final class StateAdopter
         if (!$this->pending()) {
             return true;
         }
+        $wasBlocked = $this->blockedState() !== null;
         try {
             $result = $this->adopt();
         } catch (\Throwable $e) {
-            // 写入中途出错：已写入的节点下次会跳过，标记还在，所以仍然不会同步 DNS
+            // 写入失败：事务已回滚，库里什么都没有留下，标记还在
             $result = new RebuildResult();
             $result->complete = false;
             $result->warnings[] = $e->getMessage();
@@ -110,27 +119,28 @@ final class StateAdopter
             return false;
         }
 
-        $wasBlocked = $this->blockedState() !== null;
-        $this->settle();
         if ($result->restored === [] && $result->unmanaged === [] && $result->missing === [] && !$wasBlocked) {
             // 首次部署：云上没有本服务的机器
             $this->logger->info('State database is new; no existing instances to adopt');
             return true;
         }
-        $this->events->warning('state_adopted', $this->adoptedMessage($result), null, null, self::context($result));
+        $message = $this->adoptedMessage($result);
+        if ($result->mostlyMissing()) {
+            // 多数节点"找不到实例"更像是凭证或配置的问题，而不是机器真的没了；拦不住，但要让人马上看到
+            $this->events->critical('state_adopted', $message, null, null, self::context($result));
+        } else {
+            $this->events->warning('state_adopted', $message, null, null, self::context($result));
+        }
         return true;
     }
 
     /**
      * 手动重建（Dnslb::rebuildState()）：规则同上，每次执行记录一条 state_rebuilt 事件。
+     * 完整的手动重建就是一次接管，"新库"标记一并清除。
      */
     public function rebuild(): RebuildResult
     {
         $result = $this->adopt();
-        if ($result->complete) {
-            // 完整的手动重建就是一次接管
-            $this->settle();
-        }
         $message = '重建状态库：补充 ' . count($result->restored) . ' 个在线节点';
         if ($result->unmanaged !== []) {
             $message .= '，' . count($result->unmanaged) . ' 台带标签的实例未接管（留给孤儿巡检）';
@@ -139,14 +149,14 @@ final class StateAdopter
             $message .= '，' . count($result->warnings) . ' 条需要确认';
         }
         if (!$result->complete) {
-            $message .= '；DNS 记录或部分云厂商的实例未能读取，没有写入任何节点';
+            $message .= '；无法确认云上现有的机器，没有写入任何节点';
         }
         $this->events->info('state_rebuilt', $message, null, null, self::context($result));
         return $result;
     }
 
     /**
-     * 比对云上实例、DNS 记录和状态库，写入可以接管的节点。结果不完整时什么都不写。
+     * 比对云上实例、DNS 记录和状态库，写入可以接管的节点并清除"新库"标记。无法确认时什么都不写。
      */
     private function adopt(): RebuildResult
     {
@@ -174,11 +184,12 @@ final class StateAdopter
         if (!$result->complete) {
             return $result;
         }
+        $result->published = count($inDns);
 
         /** @var array<string,true> 云上有实例、或状态库里已有的节点 ID */
         $known = [];
-        /** @var array<string,Instance> 节点 ID => 要接管的实例 */
-        $adopting = [];
+        /** @var array<string,Instance[]> 节点 ID => 可以接管的实例（正常只有一台） */
+        $candidates = [];
         foreach ($instances as $instance) {
             if ($instance->status === Instance::GONE) {
                 continue;
@@ -198,16 +209,23 @@ final class StateAdopter
                 }
                 continue;
             }
-            $reason = isset($adopting[$nodeId])
-                ? "与实例 {$adopting[$nodeId]->id} 的节点 ID 相同"
-                : $this->unmanagedReason($instance, isset($inDns[$nodeId]));
+            $reason = $this->unmanagedReason($instance, isset($inDns[$nodeId]));
             if ($reason !== null) {
                 $result->unmanaged[] = $instance;
                 $result->warnings[] = "{$label}（{$nodeId}）{$reason}，未接管，留给孤儿巡检；"
                     . '如果同一云账号里有另一套部署使用了相同的服务名，这可能是它的机器';
                 continue;
             }
-            $adopting[$nodeId] = $instance;
+            $candidates[$nodeId][] = $instance;
+        }
+
+        $ambiguous = $this->ambiguous($candidates);
+        if ($ambiguous !== []) {
+            $blocked = new RebuildResult();
+            $blocked->complete = false;
+            $blocked->published = $result->published;
+            $blocked->warnings = $ambiguous;
+            return $blocked;
         }
 
         foreach (array_keys($inDns) as $nodeId) {
@@ -217,18 +235,44 @@ final class StateAdopter
             }
         }
         if ($result->missing !== []) {
-            $result->warnings[] = sprintf(
-                'DNS 中有 %d 个节点在云上找不到对应的实例（%s），下一次同步时从 DNS 摘除；'
-                . '如果它们所在的机房已从配置的 launch 中删除，实例可能仍在运行，需要手动处理',
-                count($result->missing),
-                implode('、', $result->missing)
-            );
+            $result->warnings[] = $this->missingNote($result, count($result->missing));
         }
 
-        foreach ($adopting as $nodeId => $instance) {
-            $result->restored[] = $this->insert((string) $nodeId, $instance, $now);
-        }
+        // 写入节点和清除标记要么都生效、要么都不生效：只写了一部分节点的状态库不能留给任何人用
+        $this->database->transaction(function () use ($candidates, $now, $result): void {
+            foreach ($candidates as $nodeId => $list) {
+                $result->restored[] = $this->insert((string) $nodeId, $list[0], $now);
+            }
+            $this->settle();
+        });
         return $result;
+    }
+
+    /**
+     * 同一个节点 ID 有两台都可以接管的实例（建机结果未知、换下一种建机方式后，前一种又建出来的那台还没有清理）。
+     * DNS 里这个节点只有一条记录，从节点 ID 看不出它指向哪一台：选错会把记录改到从未上线过的那台，
+     * 正在服务的那台则成了可以被 cleanupOrphans() 删除的孤儿。所以不猜，交给人删掉多余的一台。
+     *
+     * @param array<string,Instance[]> $candidates
+     * @return string[] 每个这样的节点一条说明
+     */
+    private function ambiguous(array $candidates): array
+    {
+        $notes = [];
+        foreach ($candidates as $nodeId => $list) {
+            if (count($list) < 2) {
+                continue;
+            }
+            $notes[] = sprintf(
+                '节点 %s 有 %d 台实例（%s），无法判断 DNS 记录指向哪一台：对照记录里的 IP，删除不在 DNS 中的那台之后自动继续',
+                $nodeId,
+                count($list),
+                implode('、', array_map(static function (Instance $instance): string {
+                    return "{$instance->provider}/{$instance->id} " . ($instance->ipv4 ?? $instance->ipv6 ?? '无公网 IP');
+                }, $list))
+            );
+        }
+        return $notes;
     }
 
     /**
@@ -271,7 +315,8 @@ final class StateAdopter
         $node->ipv6 = $instance->ipv6;
         $node->elasticIp = $instance->elasticIp;
         $node->transition(Node::IN_SERVICE, $now);
-        // 先按健康处理（它们本来就在 DNS 中），health 进程下一轮重新确认
+        // 先按健康处理（它们本来就在 DNS 中），health 进程下一轮重新确认。DNS 只告诉我们节点 ID：
+        // 开启 IPv6 时某个协议族当时已被摘除、或加权路由下同一机房配了两种权重的，要到这次同步之后才会纠正
         foreach ([$node->v4, $node->v6] as $health) {
             $health->healthy = true;
             $health->since = $now;
@@ -316,7 +361,8 @@ final class StateAdopter
             "状态库是新建的，但无法确认云上现有的机器：{$reason}。确认之前不建机、不同步 DNS，现有记录保持不变，"
             . '现有机器没有健康检查和扩缩容；每次 tick 重试'
             . ($since < $now ? '（已持续 ' . intdiv($now - $since, 60) . ' 分钟）' : '')
-            . '。请检查云厂商密钥和 DNS 权限；不再使用的云厂商从 launch 配置中删除',
+            . '。列不出实例或读不到 DNS 时请检查云厂商密钥和 DNS 权限；确实不再使用的云厂商可以从 launch 配置中删除，'
+            . '但它上面仍在 DNS 中的节点会被当作实例已删除、从 DNS 摘除',
             null,
             null,
             ['since' => $since, 'reasons' => $reasons]
@@ -344,20 +390,33 @@ final class StateAdopter
                 return "{$instance->provider}/{$instance->id}";
             }, $result->unmanaged);
             $message .= sprintf(
-                '%d 台带本服务标签的实例没有接管（%s），不会自动删除：%d 分钟后由孤儿巡检告警，确认后用 Dnslb::cleanupOrphans() 处理。',
+                '%d 台带本服务标签的实例没有接管（%s），不会自动删除：约 20 分钟后由孤儿巡检告警，确认后用 Dnslb::cleanupOrphans() 处理。',
                 count($ids),
-                implode('、', array_slice($ids, 0, 10)) . (count($ids) > 10 ? ' 等' : ''),
-                intdiv(OrphanTracker::GRACE, 60)
+                implode('、', array_slice($ids, 0, 10)) . (count($ids) > 10 ? ' 等' : '')
             );
         }
         if ($result->missing !== []) {
-            $message .= sprintf(
-                'DNS 中有 %d 个节点在云上找不到实例（%s），下一次同步时摘除；所在机房已从 launch 配置删除的话实例可能仍在运行。',
-                count($result->missing),
-                implode('、', array_slice($result->missing, 0, 10)) . (count($result->missing) > 10 ? ' 等' : '')
-            );
+            $message .= $this->missingNote($result, 10) . '。';
         }
         return $message . '冷却时间、暂停状态、发布进度和事件历史没有恢复';
+    }
+
+    /**
+     * DNS 中有记录、云上找不到实例的节点的说明（不带句号）。找不到的多于找到的时，提示这更像是凭证或配置的问题。
+     *
+     * @param int $limit 最多列出多少个节点 ID
+     */
+    private function missingNote(RebuildResult $result, int $limit): string
+    {
+        $count = count($result->missing);
+        $ids = implode('、', array_slice($result->missing, 0, $limit)) . ($count > $limit ? ' 等' : '');
+        $fate = '它们的记录会从 DNS 摘除（没有其他节点可以发布时保留到新节点上线）';
+        if (!$result->mostlyMissing()) {
+            return "DNS 中有 {$count} 个节点在云上找不到实例（{$ids}），{$fate}；所在机房已从 launch 配置删除的话实例可能仍在运行";
+        }
+        return "DNS 中的 {$result->published} 个节点里有 {$count} 个在云上找不到实例（{$ids}），比找到的还多："
+            . '如果这些机器其实还在运行，说明云厂商凭证属于别的账号或权限受限，或者配置里少了它们所在的机房。'
+            . "{$fate}，机器无人管理，也不会有孤儿告警。请立即核对云厂商凭证和 launch 配置";
     }
 
     private static function context(RebuildResult $result): array

@@ -160,15 +160,15 @@ $lb = Dnslb::fromConfigFile('/etc/dnslb/web.php', ['logger' => $psrLogger]);   /
 | `health(int $duration = 55, bool $once = false, bool $dryRun = false)` | `int` | 每分钟调度：每 `health_check.interval` 秒一轮健康检查，返回完成的轮数 |
 | `status()` | `array` | 各池、节点状态和最近事件（只读本地状态库），结构见 `Operations\StatusReport` |
 | `check()` | `CheckReport` | 校验配置和外部服务（只读）。`items` 为检查项（`status` 为 ok / warn / fail、`name`、`message`），`passed()` 表示没有失败项 |
-| `takeover(bool $dryRun = false, ?string $name = null)` | `SyncResult` | 无中断地接管对外域名上的现有记录。多个域名时默认处理所有区域，传 `$name` 只接管其中一个。`changes` 为变更列表（`describe()` 可读描述），`changeIds` 为 Route 53 变更 ID（Cloudflare 为空） |
+| `takeover(bool $dryRun = false, ?string $name = null)` | `SyncResult` | 无中断地接管对外域名上的现有记录。多个域名时默认处理所有区域，传 `$name` 只接管其中一个。`changes` 为变更列表（`describe()` 可读描述），`changeIds` 为 Route 53 变更 ID（Cloudflare 为空）。状态库是新建的、tick 还没有接管云上现有的机器时抛出 `OperationException` |
 | `scale(string $pool, int $delta, bool $dryRun = false)` | `ScaleResult` | 手动扩缩容。`requested` / `allowed`（受 min / max 限制后的台数，缩容后剩下的健康节点也不少于 min）、`created` / `failed` / `drained` 为节点列表 |
 | `drain(string $nodeId, bool $dryRun = false)` | `Node` | 立即从 DNS 摘除并排空指定节点 |
 | `replace(string $nodeId, bool $dryRun = false)` | `Node` | 先建替补（返回替补节点），上线后排空指定节点 |
 | `rollout(?string $pool = null, int $batch = 1, bool $dryRun = false)` | `RolloutResult` | 发布新版本：用新机器逐台替换现有节点，由之后的 tick 逐步完成（见下方「发布新版本」）。`nodes` 为池 => 待替换节点，`warnings` 为需要注意的情况 |
 | `cancelRollout(?string $pool = null)` | — | 停止发布；已开始的替换继续完成，其余旧节点保持不变 |
 | `pause(?string $pool = null)` / `resume(?string $pool = null)` | — | 暂停 / 恢复自动增删机器（维护时用；健康检查和 DNS 摘除照常）。`resume` 同时解除连续启动失败造成的自动暂停；`$pool` 为 null 时作用于所有池 |
-| `rebuildState(bool $dryRun = false)` | `RebuildResult` | 根据云上实例和 DNS 记录补充状态库中缺失的节点，并记录 `state_rebuilt` 事件。仍在 DNS 中且实例在运行的恢复为在线（`restored`）；其余带本服务标签的实例不写入状态库（`unmanaged`），留给孤儿巡检；`missing` 为 DNS 中有记录、云上找不到实例的节点 ID；`warnings` 为需要确认的情况。读不到 DNS 记录或有云厂商的实例列不出来时什么都不写（`complete` 为 false）。状态库是新建的时 tick 会自动做同样的事（见「注意事项」），从旧备份恢复状态库后才需要手动调用 |
-| `cleanupOrphans(bool $dryRun = true)` | `OrphanCleanupResult` | 删除孤儿实例：云上带本服务标签、但连续 15 分钟没有节点引用的实例（tick 每 10 分钟检查并告警，`status()` 的 `orphans` 中列出）。**默认只预览**，`orphans` 为将要删除的孤儿；传 false 删除，`terminated` / `failed` 为结果。节点仍在 DNS 中（状态库里却没有这个在线节点）、或读不到 DNS 记录时不删除，列在 `skipped`（实例 ID => 原因）。状态库从备份恢复后先 `rebuildState()`，不要直接删除。没有节点引用的弹性 IP（`orphan_address` 告警）也在这里释放：条目的 `isAddress()` 为 true，`instanceId` 是它的 allocation ID；仍关联着实例的弹性 IP 只有在该实例也于本次删除时才释放，否则列在 `skipped` |
+| `rebuildState(bool $dryRun = false)` | `RebuildResult` | 根据云上实例和 DNS 记录补充状态库中缺失的节点，并记录 `state_rebuilt` 事件。仍在 DNS 中且实例在运行的恢复为在线（`restored`）；其余带本服务标签的实例不写入状态库（`unmanaged`），留给孤儿巡检；`missing` 为 DNS 中有记录、云上找不到实例的节点 ID（`mostlyMissing()` 为 true 时多半是凭证或配置的问题）；`warnings` 为需要确认的情况。无法确认现有机器时什么都不写（`complete` 为 false）：读不到 DNS 记录、有云厂商的实例列不出来，或同一个节点 ID 有两台可以接管的实例。状态库是新建的时 tick 会自动做同样的事（见「注意事项」），从旧备份恢复状态库后才需要手动调用 |
+| `cleanupOrphans(bool $dryRun = true, ?array $only = null)` | `OrphanCleanupResult` | 删除孤儿实例：云上带本服务标签、但连续 15 分钟没有节点引用的实例（tick 每 10 分钟检查并告警，`status()` 的 `orphans` 中列出）。**默认只预览**，`orphans` 为将要删除的孤儿；传 false 删除，`terminated` / `failed` 为结果。删除时会重新认定一次孤儿，预览之后才满 15 分钟的也在其中：把预览得到的 ID 传给 `$only`，就只处理确认过的这一批，其余列在 `skipped`。节点仍在 DNS 中（状态库里却没有这个在线节点）、或读不到 DNS 记录时不删除，列在 `skipped`（实例 ID => 原因）。状态库从备份恢复后先 `rebuildState()`，不要直接删除。没有节点引用的弹性 IP（`orphan_address` 告警）也在这里释放：条目的 `isAddress()` 为 true，`instanceId` 是它的 allocation ID；仍关联着实例的弹性 IP 只有在该实例也于本次删除时才释放，否则列在 `skipped` |
 | `app()` | `Application` | 底层组件（高级用法），例如 `$lb->app()->nodes()->live()` |
 
 - 节点对象（`Wcore\Dnslb\State\Node`）的常用属性：`nodeId`、`pool`、`state`、`provider`、`providerRegion`、`instanceId`、`ipv4`、`ipv6`、`lastError`。
@@ -326,7 +326,8 @@ foreach ($preview->skipped as $instanceId => $reason) {
     $this->warn("{$instanceId} 不会删除：{$reason}");
 }
 if ($preview->orphans !== [] && $this->confirm('确认删除这些实例、释放这些弹性 IP？')) {
-    $result = $lb->cleanupOrphans(false);
+    // 只删除刚才列出的这些：删除时会重新认定孤儿，确认期间才满 15 分钟的留到下一次预览
+    $result = $lb->cleanupOrphans(false, array_column($preview->orphans, 'instanceId'));
     foreach ($result->failed as $instanceId => $error) {
         $this->error("{$instanceId} 删除失败：{$error}");
     }
@@ -386,18 +387,23 @@ if ($preview->orphans !== [] && $this->confirm('确认删除这些实例、释�
   - Route 53：先删对外名称下 SetIdentifier 以 `dnslb-` 开头的 latency 记录，再删池记录名（`pool_domain`）下 SetIdentifier 以 `<服务名>-` 开头的记录。
   - Cloudflare：删对外名称下备注以 `dnslb node <服务名>-` 开头的记录。
 - **状态库丢失 / 更换控制器机器**：状态库不需要备份或迁移。库是新建的时（文件不存在），tick 先按标签列出云上本服务的实例，并读取 DNS 记录：
-  - 仍在 DNS 中、实例在运行（或启动 / 重启中）、池在配置中的，恢复为在线节点，健康检查和扩缩容照常继续；不会按 `min` 重新建一批，DNS 记录不变。完成后发出 `state_adopted` 通知。
-  - 其余带本服务标签的实例（当时正在预热、排空、作为替补还没上线的，已停止的，池已从配置删除的）不接管也不删除，15 分钟后由孤儿巡检告警，确认后用 `cleanupOrphans()` 处理。
-  - DNS 中有记录、云上找不到实例的节点（控制器停摆期间被删除的）在下一次同步时摘除。实例只在配置的 `launch` 机房里查找：节点所在机房已从配置删除时也会被这样摘除，而实例仍在运行，需要手动处理。
-  - 读不到 DNS 记录、或有云厂商的实例列不出来（例如新机器上密钥配错）时什么都不做：不建机、不同步 DNS，现有记录保持不变，发出 `state_adoption_blocked` 严重告警（每 30 分钟重复），每个 tick 重试，期间 tick 不发心跳、health 不探测。修好密钥即可；确实不再使用的云厂商从 `launch` 配置中删除。
-  - 恢复不了的内容：冷却时间、暂停状态（`pause()`）、发布进度、排空计时、事件历史。发布到一半时丢失状态库，需要重新 `rollout()`。
-  - 计划内更换机器时，**先停掉旧机器上的调度，再启动新机器**：两台控制器各用一份状态库同时运行，会互相把对方的节点从 DNS 中删掉。
-  - 已有的状态库（包括从旧备份恢复的）不会触发自动接管；从备份恢复后手动调用 `rebuildState()`。
+  - 仍在 DNS 中、实例在运行（或启动 / 重启中）、池在配置中的，恢复为在线节点，健康检查和扩缩容照常继续；不会按 `min` 重新建一批，已发布的记录不删除。完成后发出 `state_adopted` 通知。只用 IPv4、池内多值路由（默认）时 DNS 完全不变；开启 `dns.ipv6` 时，当时某个协议族已被摘除的节点会先被重新发布，等健康检查再次摘除；`pool_routing` 为 `weighted` 且同一机房配了不同权重的建机方式时，权重按第一种方式恢复。
+  - 其余带本服务标签的实例不接管也不删除，约 20 分钟后由孤儿巡检告警，确认后用 `cleanupOrphans()` 处理。包括：当时正在预热、排空、作为替补还没上线的；在线但当时因健康检查不通过已被摘出 DNS 的（被整池撤下的池整池如此，池随后按 `min` 补建）；已停止的；池已从配置删除的。
+  - DNS 中有记录、云上找不到实例的节点（控制器停摆期间被删除的），记录之后从 DNS 摘除（没有其他节点可以发布时保留到新节点上线）。
+  - **拦不住的情况**：云厂商的列表调用成功、但没有返回这些机器。原因可能是凭证属于另一个账号或权限受限的子用户（例如 Linode 令牌），或配置的 `launch` 里少了它们所在的机房。这和"实例已被删除"分不出来：这些节点会被摘除，池按 `min` 重建，机器仍在运行却无人管理，也没有孤儿告警。找不到的节点多于找到的时，`state_adopted` 记为严重告警并写明这种可能。计划内迁移时，在新机器上启动调度之前先运行 `check()`，核对各云厂商账号"当前 N 台属于本服务"的数字。
+  - 无法确认现有机器时什么都不做：不建机、不同步 DNS，现有记录保持不变，记录 `state_adoption_blocked` 严重告警，每个 tick 重试；期间 tick 不发心跳、health 不探测，`takeover()` 和修改节点的方法拒绝执行。事件每 30 分钟记录一次，邮件另受 `notify.throttle` 限频（默认每小时一封）。有三种情况：
+    - 读不到 DNS 记录，或有云厂商的实例列不出来（接口报错，例如密钥无效）：修好密钥即可。确实不再使用的云厂商可以从 `launch` 配置中删除，但它上面仍在 DNS 中的节点会被当作实例已删除、从 DNS 摘除。
+    - 同一个节点 ID 有两台可以接管的实例（换建机方式时多建的一台还没有清理）：告警里列出两台和各自的 IP，对照 DNS 记录，删除不在 DNS 中的那台之后自动继续。
+    - 写入状态库失败：不会留下只写了一部分的状态库，下一个 tick 重试。
+  - 恢复不了的内容：冷却时间、暂停状态（`pause()`）、发布进度、排空计时、事件历史，以及各协议族的健康状态、整池故障计时和全局冻结标记（这三项由健康检查重新得出）。发布到一半时丢失状态库，需要重新 `rollout()`。
+  - 计划内更换机器时，**先停掉旧机器上的调度，再启动新机器**：两台控制器各用一份状态库同时运行，会互相把对方的节点从 DNS 中删掉。旧机器只是暂时失联的话，恢复后调度可能自己重新启动，要确认它已经停掉。
+  - 已有的状态库（包括从旧备份恢复的）不会触发自动接管。从备份恢复时按这个顺序：停掉 tick 和 health 的调度 → 恢复文件 → `rebuildState()` → 启动调度。不停调度的话，备份之后创建的节点会先被从 DNS 摘掉，之后再运行 `rebuildState()` 也接不回来（它们成为孤儿，池另行补建）。
 - **改名或替换全部池**：建议先加新池，新节点上线后再删旧池。一次换掉全部池也不会断解析：没有可以发布的节点时，对外名称保留现有记录（发出 `dns_empty_held` 告警），旧节点继续服务到新节点上线后再切换。反过来，删掉全部池并不会让域名下线，记录和旧机器会一直保留，下线整个服务需要手动删除记录（删除后收到 `dns_empty_released`，排空开始计时，之后删除机器）。
 
 使用 Cloudflare 时：
 
 - **不区分区域**：用户被随机分配到任一池的节点。开启代理时，Cloudflare 边缘随机选择节点回源，与用户所在区域无关。
+- **接管域名之前丢失状态库**：对外名称上还有别人的记录、尚未 `takeover()` 时，Cloudflare 上没有任何本服务的记录（Route 53 这时已经有池记录）。新建的状态库因此一台都接管不了：各池按 `min` 重新建机，原来那批成为孤儿等待清理。它们这时不接流量，没有访问影响。
 - **代理模式下 DNS 缓存不再是问题**：客户端解析到的是 Cloudflare 的地址，摘除节点几秒内在边缘生效，`drain` 可以设得短一些（例如 60 ~ 300 秒）。仅 DNS 模式与 Route 53 一样受客户端缓存影响。
 - **节点侧配置**（代理模式）：防火墙放行 [Cloudflare 的 IP 段](https://www.cloudflare.com/ips/)（以及控制器的健康检查），真实客户端 IP 从 `CF-Connecting-IP` 头读取；SSL/TLS 加密模式建议用 Full (strict)，节点证书需覆盖对外域名。代理只支持 HTTP/HTTPS 的标准端口（443、8443、80、8080 等）。
 - **记录数量**：免费版 2024-09 之后添加的区域最多 200 条记录，每个节点占 1 ~ 2 条（A / AAAA）。

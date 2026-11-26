@@ -120,7 +120,7 @@ final class NodeOperations
      * 孤儿弹性 IP 在实例之后处理，受同样的 DNS 保护。没有关联实例的直接释放；仍关联着实例的，只有它所属节点的
      * 孤儿实例也在本次删除时才一并释放，否则跳过（不动别的机器正在用的地址）。
      */
-    public function cleanupOrphans(): OrphanCleanupResult
+    public function cleanupOrphans(?array $only = null): OrphanCleanupResult
     {
         $tracker = $this->app->orphanTracker();
         $tracker->track(true);
@@ -149,6 +149,10 @@ final class NodeOperations
         }
 
         foreach ($confirmed as $orphan) {
+            if ($only !== null && !in_array($orphan->instanceId, $only, true)) {
+                $result->skipped[$orphan->instanceId] = '不在确认过的列表中（预览之后才认定为孤儿），本次不处理，重新预览后再确认';
+                continue;
+            }
             if ($unreadable !== null) {
                 $result->skipped[$orphan->instanceId] = "读不到 DNS 记录，无法确认是否仍在服务：{$unreadable}";
                 continue;

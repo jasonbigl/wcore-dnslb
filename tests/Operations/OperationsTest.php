@@ -347,7 +347,7 @@ final class OperationsTest extends TestCase
         self::assertSame([], $result->restored);
         self::assertSame(['无法列出 aws 的实例：API unavailable'], $result->warnings);
         self::assertSame([], $this->t->app->nodes()->live());
-        self::assertSame('重建状态库：补充 0 个在线节点，1 条需要确认；DNS 记录或部分云厂商的实例未能读取，没有写入任何节点', $this->t->app->events()->recent(1)[0]->message);
+        self::assertSame('重建状态库：补充 0 个在线节点，1 条需要确认；无法确认云上现有的机器，没有写入任何节点', $this->t->app->events()->recent(1)[0]->message);
 
         // 读不到 DNS 记录：每台实例看起来都不在 DNS 中
         $this->aws->listFails = false;

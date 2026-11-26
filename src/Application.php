@@ -416,6 +416,7 @@ final class Application
             $this->config,
             $this->providers(),
             $this->dnsSync(),
+            $this->database(),
             $this->nodes(),
             $this->meta(),
             $this->eventRecorder(),
